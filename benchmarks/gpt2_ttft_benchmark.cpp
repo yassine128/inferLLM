@@ -14,12 +14,17 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr int kEndOfTextToken = 50256;
 constexpr int kRepetitions = 5;
+constexpr int kDecodeTokens = 20;
 
 struct PromptCase {
     const char* name;
     const char* text;
+};
+
+struct DecodeRun {
+    std::vector<int> generatedIds;
+    double milliseconds = 0.0;
 };
 
 int argmax(const std::vector<float>& logits) {
@@ -35,6 +40,62 @@ double elapsed_ms(Clock::time_point start, Clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
 
+double measure_ttft(const PromptCase& testCase,
+                    const inferllm::Tokenizer& tokenizer,
+                    const inferllm::GPT2Model& model,
+                    inferllm::GPT2KVCache* cache) {
+    if (cache != nullptr) cache->reset();
+    const auto start = Clock::now();
+    const std::vector<int> inputIds = tokenizer.encode(testCase.text);
+    const std::vector<float> logits =
+        cache == nullptr ? model.forward(inputIds)
+                         : model.forward(inputIds, *cache);
+    const int firstToken = argmax(logits);
+    static_cast<void>(tokenizer.decode({firstToken}));
+    return elapsed_ms(start, Clock::now());
+}
+
+DecodeRun measure_uncached_decode(const std::vector<int>& promptIds,
+                                  const inferllm::GPT2Model& model) {
+    std::vector<int> history = promptIds;
+    std::vector<float> logits = model.forward(history);
+    int nextToken = argmax(logits);
+    history.push_back(nextToken);
+
+    DecodeRun run;
+    run.generatedIds.reserve(kDecodeTokens + 1);
+    run.generatedIds.push_back(nextToken);
+    const auto start = Clock::now();
+    for (int step = 0; step < kDecodeTokens; ++step) {
+        logits = model.forward(history);
+        nextToken = argmax(logits);
+        history.push_back(nextToken);
+        run.generatedIds.push_back(nextToken);
+    }
+    run.milliseconds = elapsed_ms(start, Clock::now());
+    return run;
+}
+
+DecodeRun measure_cached_decode(const std::vector<int>& promptIds,
+                                const inferllm::GPT2Model& model,
+                                inferllm::GPT2KVCache& cache) {
+    cache.reset();
+    std::vector<float> logits = model.forward(promptIds, cache);
+    int nextToken = argmax(logits);
+
+    DecodeRun run;
+    run.generatedIds.reserve(kDecodeTokens + 1);
+    run.generatedIds.push_back(nextToken);
+    const auto start = Clock::now();
+    for (int step = 0; step < kDecodeTokens; ++step) {
+        logits = model.forward(std::vector<int>{nextToken}, cache);
+        nextToken = argmax(logits);
+        run.generatedIds.push_back(nextToken);
+    }
+    run.milliseconds = elapsed_ms(start, Clock::now());
+    return run;
+}
+
 }  // namespace
 
 int main() {
@@ -44,6 +105,7 @@ int main() {
         const auto loadStart = Clock::now();
         auto model = inferllm::GPT2Model::load("models/gpt2");
         const double modelLoadMs = elapsed_ms(loadStart, Clock::now());
+        auto cache = model.create_kv_cache();
 
         const std::vector<PromptCase> cases = {
             {"short", "Hello"},
@@ -61,40 +123,93 @@ int main() {
         std::cout << "Model load: " << modelLoadMs << " ms\n";
         std::cout << "TTFT includes tokenization, one forward pass, argmax, "
                      "and decoding; model load is excluded.\n";
-        std::cout << "Warm-up: 1 per prompt; measured repetitions: "
+        std::cout << "Decode latency measures the next " << kDecodeTokens
+                  << " tokens after prefill; it includes forward and argmax.\n";
+        std::cout << "Warm-up: 1 decode run per prompt; measured repetitions: "
                   << kRepetitions << "\n\n";
 
-        double totalMs = 0.0;
+        double totalUncachedTtftMs = 0.0;
+        double totalCachedTtftMs = 0.0;
+        double totalUncachedDecodeMs = 0.0;
+        double totalCachedDecodeMs = 0.0;
         int totalSamples = 0;
+
         for (const PromptCase& testCase : cases) {
-            const std::vector<int> warmupIds = tokenizer.encode(testCase.text);
-            if (warmupIds.empty() || warmupIds.size() >= 1024) {
+            const std::vector<int> promptIds = tokenizer.encode(testCase.text);
+            if (promptIds.empty() || promptIds.size() + kDecodeTokens + 1 >= 1024) {
                 throw std::runtime_error(std::string("Invalid benchmark prompt: ") +
                                          testCase.name);
             }
-            static_cast<void>(model.forward(warmupIds));
 
-            double caseTotalMs = 0.0;
-            int firstToken = kEndOfTextToken;
+            const DecodeRun uncachedWarmup =
+                measure_uncached_decode(promptIds, model);
+            const DecodeRun cachedWarmup =
+                measure_cached_decode(promptIds, model, cache);
+            if (uncachedWarmup.generatedIds != cachedWarmup.generatedIds) {
+                throw std::runtime_error(
+                    std::string("Cached and uncached warm-up tokens differ for ") +
+                    testCase.name);
+            }
+
+            double caseUncachedTtftMs = 0.0;
+            double caseCachedTtftMs = 0.0;
+            double caseUncachedDecodeMs = 0.0;
+            double caseCachedDecodeMs = 0.0;
+
             for (int repetition = 0; repetition < kRepetitions; ++repetition) {
-                const auto start = Clock::now();
-                const std::vector<int> inputIds = tokenizer.encode(testCase.text);
-                const std::vector<float> logits = model.forward(inputIds);
-                firstToken = argmax(logits);
-                static_cast<void>(tokenizer.decode({firstToken}));
-                const double sampleMs = elapsed_ms(start, Clock::now());
-                caseTotalMs += sampleMs;
-                totalMs += sampleMs;
+                caseUncachedTtftMs +=
+                    measure_ttft(testCase, tokenizer, model, nullptr);
+                caseCachedTtftMs +=
+                    measure_ttft(testCase, tokenizer, model, &cache);
+
+                const DecodeRun uncached =
+                    measure_uncached_decode(promptIds, model);
+                const DecodeRun cached =
+                    measure_cached_decode(promptIds, model, cache);
+                if (uncached.generatedIds != cached.generatedIds) {
+                    throw std::runtime_error(
+                        std::string("Cached and uncached tokens differ for ") +
+                        testCase.name);
+                }
+
+                caseUncachedDecodeMs +=
+                    uncached.milliseconds / kDecodeTokens;
+                caseCachedDecodeMs += cached.milliseconds / kDecodeTokens;
                 ++totalSamples;
             }
 
-            std::cout << testCase.name << ": prompt_tokens=" << warmupIds.size()
-                      << ", avg_TTFT_ms=" << caseTotalMs / kRepetitions
-                      << ", first_token_id=" << firstToken << '\n';
+            totalUncachedTtftMs += caseUncachedTtftMs;
+            totalCachedTtftMs += caseCachedTtftMs;
+            totalUncachedDecodeMs += caseUncachedDecodeMs;
+            totalCachedDecodeMs += caseCachedDecodeMs;
+
+            std::cout << testCase.name
+                      << ": prompt_tokens=" << promptIds.size()
+                      << ", uncached_TTFT_ms="
+                      << caseUncachedTtftMs / kRepetitions
+                      << ", cached_TTFT_ms="
+                      << caseCachedTtftMs / kRepetitions
+                      << ", uncached_decode_ms/token="
+                      << caseUncachedDecodeMs / kRepetitions
+                      << ", cached_decode_ms/token="
+                      << caseCachedDecodeMs / kRepetitions
+                      << ", decode_speedup="
+                      << caseUncachedDecodeMs / caseCachedDecodeMs << "x\n";
         }
 
-        std::cout << "\nOverall average TTFT: " << totalMs / totalSamples
-                  << " ms (" << totalSamples << " measured prompts)\n";
+        const double mean = static_cast<double>(totalSamples);
+        const double averageUncachedDecodeMs =
+            totalUncachedDecodeMs / mean;
+        const double averageCachedDecodeMs = totalCachedDecodeMs / mean;
+        std::cout << "\nOverall average TTFT: uncached="
+                  << totalUncachedTtftMs / mean
+                  << " ms, cached=" << totalCachedTtftMs / mean << " ms\n";
+        std::cout << "Overall average decode latency: uncached="
+                  << averageUncachedDecodeMs
+                  << " ms/token, cached=" << averageCachedDecodeMs
+                  << " ms/token, speedup="
+                  << averageUncachedDecodeMs / averageCachedDecodeMs << "x\n";
+        std::cout << "Samples per mode: " << totalSamples << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Benchmark failed: " << error.what() << '\n';

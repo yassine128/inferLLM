@@ -302,6 +302,7 @@ struct GPT2Model::Impl {
         Linear feedForwardProjection;
     };
 
+    std::shared_ptr<const void> cacheIdentity = std::make_shared<const int>(0);
     cublasHandle_t cublas = nullptr;
     DeviceBuffer tokenEmbeddings;
     DeviceBuffer positionEmbeddings;
@@ -332,6 +333,11 @@ GPT2Model::GPT2Model(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 GPT2Model::GPT2Model(GPT2Model&&) noexcept = default;
 GPT2Model& GPT2Model::operator=(GPT2Model&&) noexcept = default;
 GPT2Model::~GPT2Model() = default;
+
+GPT2KVCache GPT2Model::create_kv_cache() const {
+    if (!impl_) throw std::logic_error("GPT2Model has been moved from.");
+    return GPT2KVCache(impl_->cacheIdentity);
+}
 
 GPT2Model GPT2Model::load(const std::filesystem::path& modelDirectory) {
     validate_config(modelDirectory / "config.json");
@@ -383,10 +389,30 @@ GPT2Model GPT2Model::load(const std::filesystem::path& modelDirectory) {
 }
 
 std::vector<float> GPT2Model::forward(const std::vector<int>& inputIds) const {
+    return forward_impl(inputIds, nullptr);
+}
+
+std::vector<float> GPT2Model::forward(const std::vector<int>& inputIds,
+                                      GPT2KVCache& cache) const {
+    return forward_impl(inputIds, &cache);
+}
+
+std::vector<float> GPT2Model::forward_impl(const std::vector<int>& inputIds,
+                                           GPT2KVCache* cache) const {
     if (!impl_) throw std::logic_error("GPT2Model has been moved from.");
+    if (cache != nullptr && !cache->belongs_to(impl_->cacheIdentity)) {
+        throw std::invalid_argument(
+            "GPT-2 KV cache was created by a different model.");
+    }
     if (inputIds.empty() || inputIds.size() > kContextLength) {
         throw std::invalid_argument(
             "GPT-2 input must contain between 1 and 1024 token IDs.");
+    }
+    const int pastLength =
+        cache == nullptr ? 0 : static_cast<int>(cache->cached_tokens());
+    if (pastLength + static_cast<int>(inputIds.size()) > kContextLength) {
+        throw std::invalid_argument(
+            "GPT-2 input exceeds the remaining KV cache context.");
     }
     for (const int token : inputIds) {
         if (token < 0 || token >= kVocabularySize) {
@@ -417,19 +443,33 @@ std::vector<float> GPT2Model::forward(const std::vector<int>& inputIds) const {
                "Uploading GPT-2 input IDs");
     detail::add_embeddings(deviceIds.get(), impl_->tokenEmbeddings.get(),
                            impl_->positionEmbeddings.get(), hidden.get(),
-                           sequenceLength, kHiddenSize);
+                           sequenceLength, kHiddenSize, pastLength);
 
-    for (const Impl::Block& block : impl_->blocks) {
+    for (std::size_t layerIndex = 0; layerIndex < impl_->blocks.size();
+         ++layerIndex) {
+        const Impl::Block& block = impl_->blocks[layerIndex];
         detail::layer_norm(hidden.get(), block.ln1Weight.get(),
                            block.ln1Bias.get(), normalized.get(),
                            sequenceLength, kHiddenSize, kLayerNormEpsilon);
         impl_->linear(normalized.get(), block.attention, qkv.get(),
                       sequenceLength, kHiddenSize, 3 * kHiddenSize);
+        float* layerKeys =
+            cache == nullptr ? nullptr : cache->keys_for_layer(layerIndex);
+        float* layerValues =
+            cache == nullptr ? nullptr : cache->values_for_layer(layerIndex);
         detail::split_qkv(qkv.get(), query.get(), key.get(), value.get(),
-                          sequenceLength, kHiddenSize, kHeadCount);
-        detail::causal_attention(query.get(), key.get(), value.get(),
-                                 attention.get(), sequenceLength, kHiddenSize,
-                                 kHeadCount);
+                          sequenceLength, kHiddenSize, kHeadCount, layerKeys,
+                          layerValues, cache == nullptr ? 0 : kContextLength,
+                          pastLength);
+        const float* attentionKeys =
+            cache == nullptr ? key.get() : layerKeys;
+        const float* attentionValues =
+            cache == nullptr ? value.get() : layerValues;
+        const int keyCapacity =
+            cache == nullptr ? sequenceLength : kContextLength;
+        detail::causal_attention(
+            query.get(), attentionKeys, attentionValues, attention.get(),
+            sequenceLength, kHiddenSize, kHeadCount, pastLength, keyCapacity);
         impl_->linear(attention.get(), block.attentionProjection, residual.get(),
                       sequenceLength, kHiddenSize, kHiddenSize);
         detail::add_residual(hidden.get(), residual.get(), hidden.get(),
@@ -470,6 +510,7 @@ std::vector<float> GPT2Model::forward(const std::vector<int>& inputIds) const {
                           hostLogits.size() * sizeof(float),
                           cudaMemcpyDeviceToHost),
                "Downloading GPT-2 logits");
+    if (cache != nullptr) cache->append(inputIds.size());
     return hostLogits;
 }
 

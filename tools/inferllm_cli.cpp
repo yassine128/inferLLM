@@ -47,11 +47,11 @@ int main(int argc, char** argv) {
         }
 
         auto model = inferllm::GPT2Model::load("models/gpt2");
+        auto cache = model.create_kv_cache();
+        std::vector<float> logits = model.forward(inputIds, cache);
         std::vector<int> generatedIds;
         generatedIds.reserve(kMaxNewTokens);
-        for (std::size_t i = 0;
-             i < kMaxNewTokens && inputIds.size() < kContextLength; ++i) {
-            const std::vector<float> logits = model.forward(inputIds);
+        for (std::size_t i = 0; i < kMaxNewTokens; ++i) {
             const auto best = std::max_element(logits.begin(), logits.end());
             if (best == logits.end()) {
                 throw std::runtime_error("GPT-2 returned no output logits.");
@@ -61,8 +61,12 @@ int main(int argc, char** argv) {
                 static_cast<int>(std::distance(logits.begin(), best));
             if (nextToken == kEndOfTextToken) break;
 
-            inputIds.push_back(nextToken);
             generatedIds.push_back(nextToken);
+            if (i + 1 == kMaxNewTokens ||
+                cache.cached_tokens() == kContextLength) {
+                break;
+            }
+            logits = model.forward(std::vector<int>{nextToken}, cache);
         }
 
         std::cout << prompt << tokenizer.decode(generatedIds) << '\n';

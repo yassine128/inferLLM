@@ -24,14 +24,15 @@ __global__ void embeddings_kernel(const int* inputIds,
                                   const float* tokenEmbeddings,
                                   const float* positionEmbeddings,
                                   float* output, int sequenceLength,
-                                  int hiddenSize) {
+                                  int hiddenSize, int positionOffset) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     const int count = sequenceLength * hiddenSize;
     if (index >= count) return;
 
-    const int position = index / hiddenSize;
+    const int inputPosition = index / hiddenSize;
+    const int position = positionOffset + inputPosition;
     const int column = index % hiddenSize;
-    const int token = inputIds[position];
+    const int token = inputIds[inputPosition];
     output[index] = tokenEmbeddings[token * hiddenSize + column] +
                     positionEmbeddings[position * hiddenSize + column];
 }
@@ -77,7 +78,9 @@ __global__ void layer_norm_kernel(const float* input, const float* weight,
 
 __global__ void split_qkv_kernel(const float* input, float* query, float* key,
                                  float* value, int sequenceLength,
-                                 int hiddenSize, int headSize) {
+                                 int hiddenSize, int headSize,
+                                 float* cacheKeys, float* cacheValues,
+                                 int cacheCapacity, int positionOffset) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     const int count = sequenceLength * hiddenSize;
     if (index >= count) return;
@@ -91,14 +94,23 @@ __global__ void split_qkv_kernel(const float* input, float* query, float* key,
     query[offset] = input[source];
     key[offset] = input[source + hiddenSize];
     value[offset] = input[source + 2 * hiddenSize];
+    if (cacheKeys != nullptr) {
+        const int cacheOffset =
+            (head * cacheCapacity + positionOffset + position) * headSize +
+            (column % headSize);
+        cacheKeys[cacheOffset] = input[source + hiddenSize];
+        cacheValues[cacheOffset] = input[source + 2 * hiddenSize];
+    }
 }
 
 __global__ void causal_attention_kernel(const float* query, const float* key,
                                         const float* value, float* output,
                                         int sequenceLength, int hiddenSize,
-                                        int headCount) {
+                                        int headCount, int pastLength,
+                                        int keyCapacity) {
     const int head = blockIdx.x;
     const int position = blockIdx.y;
+    const int absolutePosition = pastLength + position;
     const int headSize = hiddenSize / headCount;
     const int thread = threadIdx.x;
     const float scale = rsqrtf(static_cast<float>(headSize));
@@ -106,10 +118,11 @@ __global__ void causal_attention_kernel(const float* query, const float* key,
     __shared__ float reduction[kThreads];
 
     float localMaximum = -1.0e30f;
-    for (int attended = thread; attended <= position; attended += blockDim.x) {
+    for (int attended = thread; attended <= absolutePosition;
+         attended += blockDim.x) {
         const int queryOffset =
             (head * sequenceLength + position) * headSize;
-        const int keyOffset = (head * sequenceLength + attended) * headSize;
+        const int keyOffset = (head * keyCapacity + attended) * headSize;
         float score = 0.0f;
         for (int column = 0; column < headSize; ++column) {
             score += query[queryOffset + column] * key[keyOffset + column];
@@ -130,7 +143,8 @@ __global__ void causal_attention_kernel(const float* query, const float* key,
     const float maximum = reduction[0];
 
     float localSum = 0.0f;
-    for (int attended = thread; attended <= position; attended += blockDim.x) {
+    for (int attended = thread; attended <= absolutePosition;
+         attended += blockDim.x) {
         scores[attended] = expf(scores[attended] - maximum);
         localSum += scores[attended];
     }
@@ -144,9 +158,9 @@ __global__ void causal_attention_kernel(const float* query, const float* key,
 
     for (int column = thread; column < headSize; column += blockDim.x) {
         float result = 0.0f;
-        for (int attended = 0; attended <= position; ++attended) {
+        for (int attended = 0; attended <= absolutePosition; ++attended) {
             const int valueOffset =
-                (head * sequenceLength + attended) * headSize + column;
+                (head * keyCapacity + attended) * headSize + column;
             result += (scores[attended] / denominator) * value[valueOffset];
         }
         output[position * hiddenSize + head * headSize + column] = result;
@@ -178,11 +192,11 @@ __global__ void add_residual_kernel(const float* left, const float* right,
 
 void add_embeddings(const int* inputIds, const float* tokenEmbeddings,
                     const float* positionEmbeddings, float* output,
-                    int sequenceLength, int hiddenSize) {
+                    int sequenceLength, int hiddenSize, int positionOffset) {
     const int count = sequenceLength * hiddenSize;
     embeddings_kernel<<<(count + kThreads - 1) / kThreads, kThreads>>>(
         inputIds, tokenEmbeddings, positionEmbeddings, output, sequenceLength,
-        hiddenSize);
+        hiddenSize, positionOffset);
     check_launch("GPT-2 embedding kernel");
 }
 
@@ -194,22 +208,26 @@ void layer_norm(const float* input, const float* weight, const float* bias,
 }
 
 void split_qkv(const float* input, float* query, float* key, float* value,
-               int sequenceLength, int hiddenSize, int headCount) {
+               int sequenceLength, int hiddenSize, int headCount,
+               float* cacheKeys, float* cacheValues, int cacheCapacity,
+               int positionOffset) {
     const int count = sequenceLength * hiddenSize;
     split_qkv_kernel<<<(count + kThreads - 1) / kThreads, kThreads>>>(
         input, query, key, value, sequenceLength, hiddenSize,
-        hiddenSize / headCount);
+        hiddenSize / headCount, cacheKeys, cacheValues, cacheCapacity,
+        positionOffset);
     check_launch("GPT-2 QKV split kernel");
 }
 
 void causal_attention(const float* query, const float* key, const float* value,
                       float* output, int sequenceLength, int hiddenSize,
-                      int headCount) {
+                      int headCount, int pastLength, int keyCapacity) {
     dim3 grid(static_cast<unsigned int>(headCount),
               static_cast<unsigned int>(sequenceLength));
     causal_attention_kernel<<<grid, kThreads>>>(query, key, value, output,
                                                  sequenceLength, hiddenSize,
-                                                 headCount);
+                                                 headCount, pastLength,
+                                                 keyCapacity);
     check_launch("GPT-2 causal attention kernel");
 }
 
